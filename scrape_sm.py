@@ -8,12 +8,15 @@ Run with --help for usage.
 """
 
 import argparse
+import http.cookiejar
 import json
 import logging
+import random
 import re
 import sqlite3
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 from html import unescape as html_unescape
@@ -27,12 +30,103 @@ COLLECTION_JSON = BASE_URL + "/collections/green-coffee/products.json"
 DELAY = 3  # seconds between requests
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 
+# Sweet Maria's sits behind Shopify + Cloudflare, which sheds non-browser
+# clients when the calling IP's reputation is poor. Normally this endpoint
+# answers a plain urllib request immediately; when it does not, the two
+# rejections to tell apart are:
+#
+#   429, body "local_rate_limited", Retry-After: 60 — Shopify's throttle.
+#       Worth a few patient retries, since a genuine transient 429 clears.
+#
+#   403 with "cf-mitigated: challenge" — Cloudflare wants a browser to run a
+#       JS challenge. A script cannot pass it, so stop rather than retry.
+#
+# If every attempt fails, the client is being shed rather than throttled.
+# Retrying harder will not help and makes the block worse; wait it out, or try
+# a different network. Observed once from one network and not from another,
+# though elapsed idle time was a confound, so which mattered is unconfirmed.
+#
+# Neither case is a permissions problem: the endpoint is public and
+# unauthenticated, and the scraper sends no credentials.
+RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+RETRY_ATTEMPTS = 4
+RETRY_WAIT_CAP = 120  # seconds
+RETRY_WAIT_BASE = 60  # matches the Retry-After Shopify advertises
 
-def _http_get(url):
-    """Fetch a URL and return the response body as a string."""
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return resp.read().decode()
+
+class BotChallenge(Exception):
+    """Cloudflare served a JS challenge instead of content. Not retryable."""
+
+
+# Keep Shopify's session cookies across requests, as a browser would.
+_OPENER = urllib.request.build_opener(
+    urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+)
+
+
+def _retry_wait(attempt, retry_after=None):
+    """Seconds to wait before retry number `attempt` (1-based)."""
+    wait = RETRY_WAIT_BASE * attempt
+    if retry_after is not None:
+        try:
+            wait = max(wait, int(retry_after))
+        except (TypeError, ValueError):
+            pass
+    wait = min(wait, RETRY_WAIT_CAP)
+    return wait * (0.75 + 0.5 * random.random())  # jitter so retries spread out
+
+
+def _http_get(url, attempts=RETRY_ATTEMPTS):
+    """Fetch a URL and return the response body as a string.
+
+    Waits out Shopify's intermittent rate limiting. Raises BotChallenge if
+    Cloudflare demands a browser challenge, and re-raises the last error if
+    every attempt fails.
+    """
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    for attempt in range(1, attempts + 1):
+        try:
+            with _OPENER.open(req, timeout=30) as resp:
+                return resp.read().decode()
+        except urllib.error.HTTPError as e:
+            if e.headers.get("cf-mitigated") == "challenge":
+                raise BotChallenge(
+                    "Cloudflare is serving a bot challenge; scripted requests "
+                    "cannot pass it. Wait for the block to expire (tens of "
+                    "minutes to hours of idle), or try a different network."
+                ) from e
+            if e.code not in RETRY_STATUSES or attempt == attempts:
+                raise
+            wait = _retry_wait(attempt, e.headers.get("Retry-After"))
+            logger.info(
+                "HTTP %d for %s — retry %d/%d in %.0fs",
+                e.code,
+                url,
+                attempt,
+                attempts - 1,
+                wait,
+            )
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt == attempts:
+                raise
+            wait = _retry_wait(attempt)
+            logger.info(
+                "%s for %s — retry %d/%d in %.0fs",
+                e,
+                url,
+                attempt,
+                attempts - 1,
+                wait,
+            )
+        time.sleep(wait)
+    raise AssertionError("unreachable")
 
 
 def find_coffee(conn, query: str, cmd: str):
@@ -537,7 +631,17 @@ def main_all(include_out_of_stock=False):
     )
 
     # Fetch full catalog from Shopify JSON API
-    catalog = get_catalog()
+    try:
+        catalog = get_catalog()
+    except BotChallenge as e:
+        print(f"❌ Blocked: {e}")
+        conn.close()
+        return
+    except Exception as e:
+        print(f"❌ Catalog fetch failed: {e}")
+        print("   Sweet Maria's is rate limiting or down. Try again later.")
+        conn.close()
+        return
     if not catalog:
         print("❌ Catalog returned 0 products — API may be down. Aborting.")
         conn.close()
@@ -601,6 +705,10 @@ def main_all(include_out_of_stock=False):
         print(f"[{i}/{len(new_urls)}] {url.split('/')[-1]}")
         try:
             data = scrape_product(url)
+        except BotChallenge as e:
+            print(f"    ❌ Blocked: {e}")
+            print("   Stopping. Progress so far is saved; re-run later.")
+            break
         except Exception as e:
             logger.warning("scrape failed for %s: %s", url, e)
             print("    ⚠️  Failed")
