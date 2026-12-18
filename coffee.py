@@ -1263,6 +1263,110 @@ def profile(query, no_decaf=False):
     conn.close()
 
 
+def similar(
+    query,
+    no_decaf=False,
+    exclude_urls=None,
+    top_n=5,
+    include_tried=False,
+    any_stock=False,
+):
+    """Rank the coffees nearest a target in flavor space, in-stock only by default."""
+    conn = init_db()
+    conn.row_factory = sqlite3.Row
+
+    target = find_coffee(conn, query, "similar")
+    if not target:
+        conn.close()
+        return
+    if not target["dry_fragrance"]:
+        print(f"Found '{target['name']}' but it has no flavor data.")
+        conn.close()
+        return
+
+    all_scored = get_scored_coffees(conn, no_decaf=no_decaf, exclude_urls=exclude_urls)
+    ratings = {
+        r["url"]: r["rating"] for r in conn.execute("SELECT url, rating FROM tried")
+    }
+    conn.close()
+
+    all_vecs = [to_vector(c) for c in all_scored]
+    weighted_distance = make_weighted_distance(all_vecs)
+    stddevs = compute_dim_stddevs(all_vecs)
+    target_vec = to_vector(target)
+    ds = _dscale()
+
+    candidates = [
+        c
+        for c in all_scored
+        if c["url"] != target["url"]
+        and (any_stock or c["in_stock"])
+        and (include_tried or c["url"] not in ratings)
+    ]
+    if not candidates:
+        print("No candidate coffees match those filters.")
+        return
+
+    ranked = sorted(
+        (
+            (
+                c,
+                weighted_distance(
+                    to_vector(c), target_vec, url_a=c["url"], url_b=target["url"]
+                ),
+            )
+            for c in candidates
+        ),
+        key=lambda x: x[1],
+    )
+
+    stock_str = "In Stock ✅" if target["in_stock"] else "Out of Stock ❌"
+    pool = "whole catalog" if any_stock else "in stock"
+    if include_tried:
+        pool += ", including tried"
+    print(f"\n{'━' * 60}")
+    print(f"  MOST SIMILAR TO: {target['name']}")
+    print(f"{'━' * 60}")
+    print(f"  Score: {target['total_score']}  |  ${target['price']}  |  {stock_str}")
+    print(f"  Processing: {target['processing']}")
+    print(f"  Pool: {len(candidates)} coffees ({pool})")
+
+    top_flavs = sorted(
+        [
+            (DIMS[d][0], target_vec[d] * ds[d])
+            for d in range(10, 22)
+            if target_vec[d] * ds[d] > 0.5
+        ],
+        key=lambda x: -x[1],
+    )[:5]
+    if top_flavs:
+        print(f"  Top flavors: {', '.join(f'{n}:{v:.1f}' for n, v in top_flavs)}")
+    print()
+
+    for i, (c, dist) in enumerate(ranked[:top_n], 1):
+        cvec = to_vector(c)
+        diffs = [
+            (DIMS[j][0], cvec[j] * ds[j] - target_vec[j] * ds[j])
+            for j in range(22)
+            if abs(cvec[j] - target_vec[j]) > 0.5 * stddevs[j]
+        ]
+        diffs.sort(key=lambda x: -abs(x[1]))
+        higher = [f"{n}+{d:.1f}" for n, d in diffs if d > 0][:3]
+        lower = [f"{n}{d:.1f}" for n, d in diffs if d < 0][:2]
+        sym = {"+": " 👍", "0": " 😐", "-": " 👎"}.get(ratings.get(c["url"]), "")
+        flag = "" if c["in_stock"] else " ❌"
+        print(f"  {i}. {c['name']}{sym}{flag}  (dist={dist:.3f})")
+        print(f"     Score: {c['total_score']}  |  ${c['price']}  |  {c['processing']}")
+        print(f"     {c['url']}")
+        desc = []
+        if higher:
+            desc.append(f"more {', '.join(higher)}")
+        if lower:
+            desc.append(f"less {', '.join(lower)}")
+        print(f"     {'; '.join(desc) if desc else 'Very close flavor match!'}")
+        print()
+
+
 def _min_weight_matching(n, weight_fn):
     """Find the minimum-weight perfect matching for n items (n must be even).
 
@@ -4464,12 +4568,38 @@ def html_report(
                 "url": r["url"],
                 "in_stock": bool(r["in_stock"]),
                 "score": r["total_score"],
+                "price": r["price"],
+                "processing": r["processing"] or "",
                 "flavors": ", ".join(f"{n}:{v}" for n, v in top_flavs)
                 if top_flavs
                 else "",
                 "text": text_kw,
+                # Raw per-dimension values, for overlaying a searched coffee on
+                # the distribution box plots (which are drawn in raw units).
+                "raw": [r[c] for c in ALL_COLS],
             }
         )
+
+    # --- Nearest in-stock neighbors, for the search highlight ---
+    # Precomputed here so the page can answer "what in-stock coffee is closest
+    # to this one?" without reimplementing the distance function in JS.
+    neighbor_distance = make_weighted_distance(vecs)
+    in_stock_indices = [i for i in range(n_coffees) if rows[i]["in_stock"]]
+    for i in range(n_coffees):
+        near = sorted(
+            (
+                (
+                    j,
+                    neighbor_distance(
+                        vecs[i], vecs[j], url_a=rows[i]["url"], url_b=rows[j]["url"]
+                    ),
+                )
+                for j in in_stock_indices
+                if j != i
+            ),
+            key=lambda x: x[1],
+        )[:5]
+        coffees_json[i]["near"] = [{"i": j, "d": round(float(d), 3)} for j, d in near]
 
     # --- Correlations ---
     correlations = []
@@ -4843,6 +4973,31 @@ if __name__ == "__main__":
     )
     p.add_argument("query", help="coffee name (fuzzy) or URL")
 
+    # --- similar ---
+    p = sub.add_parser(
+        "similar",
+        parents=[common],
+        help="rank the coffees nearest a given coffee in flavor space",
+    )
+    p.add_argument("query", help="coffee name (fuzzy) or URL")
+    p.add_argument(
+        "--top",
+        type=int,
+        default=5,
+        metavar="N",
+        help="number of matches to show (default: %(default)s)",
+    )
+    p.add_argument(
+        "--include-tried",
+        action="store_true",
+        help="also consider coffees you've already tried",
+    )
+    p.add_argument(
+        "--any-stock",
+        action="store_true",
+        help="search the whole catalog, not just in-stock coffees",
+    )
+
     # --- explore ---
     sub.add_parser(
         "explore",
@@ -4996,6 +5151,15 @@ if __name__ == "__main__":
         )
     elif args.command == "profile":
         profile(args.query, no_decaf=no_decaf)
+    elif args.command == "similar":
+        similar(
+            args.query,
+            no_decaf=no_decaf,
+            exclude_urls=args.exclude,
+            top_n=args.top,
+            include_tried=args.include_tried,
+            any_stock=args.any_stock,
+        )
     elif args.command == "explore":
         explore(no_decaf=no_decaf, exclude_urls=args.exclude)
     elif args.command == "pairs":

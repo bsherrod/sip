@@ -15,13 +15,15 @@ navigate the flavor space to help you decide what to buy.
   tried
 - **Profile** any coffee — see its dimension rankings, archetype mix, contrast
   pair (antipode), cluster placement, and nearest in-stock substitute
+- **Similar** — rank the in-stock coffees closest to any coffee in flavor space
 - **Explore** high/low pairs per flavor dimension to isolate specific taste
   characteristics
 - **Cluster** the catalog into flavor families with k-means and silhouette
   analysis
 - **HTML report** — a single interactive page with UMAP scatter (text-weight
   slider), archetype radars, correlation heatmap, score distributions, PCA
-  loadings, processing profiles, explore pairs, and superlatives
+  loadings, processing profiles, explore pairs, and superlatives, plus a search
+  box that rings a coffee and its nearest in-stock neighbors in every chart
   ([example](https://bsherrod.github.io/sip/examples/flavor-report.html))
 - **Text embeddings** to incorporate cupping-note semantics into distance
   calculations and map layout
@@ -71,6 +73,7 @@ spaCy minor version, bump the model URL to match.
 
 ```bash
 ./coffee.py compare "ethiopia natural"    # profile a specific coffee
+./coffee.py similar "mexico chiapas el paraiso"   # closest in-stock coffees
 ./coffee.py html                          # full interactive report
 ./coffee.py html --slider-steps 11        # fewer UMAP frames (faster)
 ```
@@ -82,6 +85,7 @@ spaCy minor version, bump the model URL to match.
 | `coffee.py recommend` | Suggest next beans (max variation from tried) |
 | `coffee.py profile <query>` | Full coffee dossier: rankings, archetypes, antipode |
 | `coffee.py compare <query>` | Alias for `profile` |
+| `coffee.py similar <query>` | Rank the coffees nearest a given one (in stock by default) |
 | `coffee.py explore` | Find contrast pairs to isolate dimensions |
 | `coffee.py insights` | Outliers, clusters, superlatives |
 | `coffee.py factors` | PCA factor analysis of latent themes |
@@ -110,6 +114,19 @@ Once built, embeddings unlock two features:
 - **UMAP slider** (in `html` report) — pre-computes UMAP layouts at multiple
   text-weight steps (0→1) with Procrustes alignment so you can smoothly see how
   text semantics reshape the flavor map.
+
+## Finding a coffee in the report
+
+The HTML report has a search box in the sticky bar. Type part of a name (or a
+processing method) and every match gets a yellow ring in the flavor map, the PCA
+biplot, the dimension box plots and the explore chart, plus a highlighted row in
+the superlatives table. Matching ignores accents and word order, so
+`mexico chiapas` finds *Mexico Organic Chiapas El Paraíso*.
+
+With three or fewer matches, the five nearest in-stock coffees also get cyan
+rings — numbered to match the panel list, with dashed connectors on the flavor
+map — which is the visual counterpart of `coffee.py similar`. Press `/` to jump
+to the box, `Esc` to clear it.
 
 ## Database
 

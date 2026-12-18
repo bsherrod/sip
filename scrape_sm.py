@@ -16,6 +16,7 @@ import re
 import sqlite3
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -129,8 +130,20 @@ def _http_get(url, attempts=RETRY_ATTEMPTS):
     raise AssertionError("unreachable")
 
 
+def _name_key(s: str) -> str:
+    """Lowercase, accent-stripped form of a name, for fuzzy matching."""
+    decomposed = unicodedata.normalize("NFD", s or "")
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).lower()
+
+
+# Commands that live in coffee.py rather than scrape_sm.py, so the
+# "multiple matches" hint names the script the user actually ran.
+_COFFEE_PY_COMMANDS = {"profile", "compare", "similar", "pairs"}
+
+
 def find_coffee(conn, query: str, cmd: str):
     """Look up a coffee by URL, product number, or name. Returns row or None."""
+    script = "./coffee.py" if cmd in _COFFEE_PY_COMMANDS else "./scrape_sm.py"
     if query.startswith("http"):
         row = conn.execute(
             "SELECT * FROM coffees WHERE url = ? OR url LIKE ?", (query, f"%{query}%")
@@ -150,13 +163,26 @@ def find_coffee(conn, query: str, cmd: str):
         print(f"Multiple coffees match product number '{query}':\n")
         for r in rows:
             print(f"  {r['name']}")
-            print(f'    ./scrape_sm.py {cmd} "{r["url"]}"')
+            print(f'    {script} {cmd} "{r["url"]}"')
             print()
         return None
     rows = conn.execute(
         "SELECT * FROM coffees WHERE name LIKE ? ORDER BY total_score DESC",
         (f"%{query}%",),
     ).fetchall()
+    if not rows:
+        # Fall back to token matching, ignoring accents and word order, so
+        # "mexico chiapas el paraiso" finds "Mexico Organic Chiapas El Paraíso".
+        tokens = _name_key(query).split()
+        if tokens:
+            rows = [
+                r
+                for r in conn.execute(
+                    "SELECT * FROM coffees WHERE name IS NOT NULL "
+                    "ORDER BY total_score DESC"
+                ).fetchall()
+                if all(t in _name_key(r["name"]) for t in tokens)
+            ]
     if not rows:
         print(f"No coffee found matching '{query}'")
         return None
@@ -165,7 +191,7 @@ def find_coffee(conn, query: str, cmd: str):
     print(f"Multiple coffees match '{query}':\n")
     for r in rows:
         print(f"  {r['name']}")
-        print(f'    ./scrape_sm.py {cmd} "{r["url"]}"')
+        print(f'    {script} {cmd} "{r["url"]}"')
         print()
     return None
 

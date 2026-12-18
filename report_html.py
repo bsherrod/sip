@@ -65,6 +65,62 @@ body {{
   color: #aaa;
   font-size: 0.8rem;
 }}
+.search-box {{
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}}
+.search-box input[type="search"] {{
+  width: 230px;
+  background: #16213e;
+  color: #e0e0e0;
+  border: 1px solid #444;
+  padding: 0.3rem 0.5rem;
+  border-radius: 4px;
+  font-size: 0.85rem;
+}}
+.search-box input[type="search"]:focus {{
+  outline: none;
+  border-color: #ffe66d;
+}}
+.search-box button {{
+  background: #16213e;
+  color: #aaa;
+  border: 1px solid #444;
+  border-radius: 4px;
+  padding: 0.25rem 0.5rem;
+  cursor: pointer;
+  font-size: 0.8rem;
+}}
+.search-box button:hover {{ color: #ffe66d; border-color: #ffe66d; }}
+.search-count {{ color: #ffe66d; font-size: 0.8rem; min-width: 5rem; }}
+#search-panel {{
+  max-width: 1200px;
+  margin: 1rem auto 0;
+  padding: 0 1rem;
+}}
+#search-panel .panel-inner {{
+  background: #16213e;
+  border: 1px solid #ffe66d;
+  border-radius: 8px;
+  padding: 0.8rem 1rem;
+}}
+#search-panel h3 {{
+  color: #ffe66d;
+  font-size: 0.95rem;
+  margin-bottom: 0.4rem;
+}}
+#search-panel ul {{ list-style: none; }}
+#search-panel li {{
+  padding: 0.25rem 0;
+  font-size: 0.85rem;
+  border-bottom: 1px solid #2a2a4a;
+}}
+#search-panel li:last-child {{ border-bottom: none; }}
+#search-panel a {{ color: #4dc9f6; text-decoration: none; }}
+#search-panel a:hover {{ text-decoration: underline; }}
+#search-panel .near {{ color: #888; font-size: 0.78rem; }}
+tr.search-hit td {{ background: rgba(255, 230, 109, 0.12); }}
 .section {{
   max-width: 1200px;
   margin: 2rem auto;
@@ -181,12 +237,22 @@ table.data-table tr:hover {{ background: #1f2f50; }}
     <label for="gs-instock">In Stock Only</label>
   </div>
   <span class="stock-count" id="stock-count-label">{data["n_coffees"]} coffees</span>
+  <span class="search-box">
+    <input type="search" id="coffee-search" placeholder="Highlight a coffee&hellip;"
+           autocomplete="off" spellcheck="false">
+    <button type="button" id="search-clear" title="Clear (Esc)">&#10005;</button>
+    <span class="search-count" id="search-count"></span>
+  </span>
 </div>
+<div id="search-panel" style="display:none"><div class="panel-inner">
+  <h3 id="search-panel-title">Matches</h3>
+  <ul id="search-panel-list"></ul>
+</div></div>
 
 <!-- Section 1: UMAP Flavor Map -->
 <div class="section">
   <h2>1. Flavor Map (UMAP)</h2>
-  <p class="desc">2D projection of the flavor space. Each dot is a coffee, colored by dominant archetype. Adjust the text-weight slider to blend cupping-note semantics into the layout.</p>
+  <p class="desc">2D projection of the flavor space. Each dot is a coffee, colored by dominant archetype. Adjust the text-weight slider to blend cupping-note semantics into the layout. Use the search box above to ring a coffee and its nearest in-stock neighbors.</p>
   <div class="controls">
     <label>Text weight:</label>
     <input type="range" id="umap-slider" min="0" max="{len(data["umap_weights"]) - 1}" value="0" step="1">
@@ -324,6 +390,223 @@ function initChart(id) {{
   return echarts.init(document.getElementById(id), 'dark');
 }}
 
+// --- Global search / highlight ---
+// window._searchMatches holds catalog indices of coffees matching the search
+// box; window._searchNear holds the nearest in-stock coffees to those matches.
+// Every per-coffee chart reads both when it renders.
+const SEARCH_COLOR = '#ffe66d';
+const NEAR_COLOR = '#4dc9f6';
+window._searchMatches = [];
+window._searchNear = [];
+
+function searchNorm(s) {{
+  return (s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase();
+}}
+
+// A coffee matches when every whitespace-separated token appears somewhere in
+// its name or processing method, so "mexico chiapas" finds
+// "Mexico Organic Chiapas El Paraiso" regardless of word order or accents.
+function searchMatchIndices(q) {{
+  const tokens = searchNorm(q).split(/\\s+/).filter(Boolean);
+  if (!tokens.length) return [];
+  const out = [];
+  for (let i = 0; i < D.coffees.length; i++) {{
+    const hay = searchNorm(D.coffees[i].name + ' ' + (D.coffees[i].processing || ''));
+    let ok = true;
+    for (let t = 0; t < tokens.length; t++) {{
+      if (hay.indexOf(tokens[t]) < 0) {{ ok = false; break; }}
+    }}
+    if (ok) out.push(i);
+  }}
+  return out;
+}}
+
+function searchIsHitName(name) {{
+  const n = searchNorm(name);
+  const m = window._searchMatches;
+  for (let k = 0; k < m.length; k++) {{
+    if (searchNorm(D.coffees[m[k]].name) === n) return true;
+  }}
+  return false;
+}}
+
+// Hollow ring overlay. silent:true keeps it from stealing tooltips or clicks
+// from the real data point underneath.
+function searchRingSeries(label, pts, color, size, showLabel) {{
+  return {{
+    name: label,
+    type: 'scatter',
+    data: pts,
+    symbol: 'circle',
+    symbolSize: size,
+    itemStyle: {{ color: 'transparent', borderColor: color, borderWidth: 2.5 }},
+    label: showLabel
+      ? {{ show: true, formatter: function(p) {{ return p.data[2]; }}, position: 'top',
+           color: color, fontSize: 10, textBorderColor: '#16213e', textBorderWidth: 3 }}
+      : {{ show: false }},
+    labelLayout: {{ hideOverlap: true, moveOverlap: 'shiftY' }},
+    tooltip: {{ show: false }},
+    silent: true,
+    z: 20
+  }};
+}}
+
+// Ring overlays for any chart with one (x, y) per coffee index.
+// Neighbor rings are numbered to match the ranking in the search panel; with
+// more than one match the union has no single ranking, so they go unlabeled.
+function searchOverlaySeries(xy) {{
+  const out = [];
+  const matches = window._searchMatches;
+  if (!matches.length) return out;
+  const near = window._searchNear;
+  if (near.length) {{
+    const ranked = matches.length === 1
+      ? (D.coffees[matches[0]].near || []).map(function(n) {{ return n.i; }})
+      : [];
+    const nearPts = [];
+    for (let k = 0; k < near.length; k++) {{
+      const p = xy(near[k]);
+      if (!p) continue;
+      const rank = ranked.indexOf(near[k]);
+      nearPts.push([p[0], p[1], rank >= 0 ? String(rank + 1) : '']);
+    }}
+    if (nearPts.length) {{
+      out.push(searchRingSeries('\\u25ce Nearest in stock', nearPts, NEAR_COLOR, 16, ranked.length > 0));
+    }}
+  }}
+  const matchPts = [];
+  for (let k = 0; k < matches.length; k++) {{
+    const p = xy(matches[k]);
+    if (p) matchPts.push([p[0], p[1], D.coffees[matches[k]].name]);
+  }}
+  if (matchPts.length) {{
+    out.push(searchRingSeries('\\u25c9 Search match', matchPts, SEARCH_COLOR, 22, matchPts.length <= 12));
+  }}
+  return out;
+}}
+
+// Raw per-dimension values of matched coffees, for the box plot overlays.
+function searchBoxOverlay(dimOffset, dimCount) {{
+  const matches = window._searchMatches;
+  if (!matches.length) return [];
+  const pts = [];
+  for (let k = 0; k < matches.length; k++) {{
+    const c = D.coffees[matches[k]];
+    if (!c.raw) continue;
+    for (let d = 0; d < dimCount; d++) {{
+      const v = c.raw[dimOffset + d];
+      if (v != null) pts.push([d, v, c.name]);
+    }}
+  }}
+  if (!pts.length) return [];
+  return [{{
+    name: '\\u25c9 Search match',
+    type: 'scatter',
+    data: pts,
+    symbolSize: 8,
+    itemStyle: {{ color: SEARCH_COLOR, borderColor: '#16213e', borderWidth: 1 }},
+    tooltip: {{
+      formatter: function(p) {{ return '<b>' + p.data[2] + '</b><br>' + p.value[1]; }}
+    }},
+    z: 20
+  }}];
+}}
+
+(function() {{
+  const input = document.getElementById('coffee-search');
+  const countEl = document.getElementById('search-count');
+  const panel = document.getElementById('search-panel');
+  const panelTitle = document.getElementById('search-panel-title');
+  const panelList = document.getElementById('search-panel-list');
+
+  function stockBadge(i) {{
+    return D.coffees[i].in_stock ? '\\u2705' : '\\u274c';
+  }}
+
+  function esc(s) {{
+    return String(s).replace(/[&<>"]/g, function(c) {{
+      return {{ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }}[c];
+    }});
+  }}
+
+  function renderPanel(q) {{
+    const matches = window._searchMatches;
+    if (!matches.length) {{
+      panel.style.display = 'none';
+      return;
+    }}
+    panelTitle.textContent = matches.length + (matches.length === 1 ? ' match for ' : ' matches for ') + '\\u201c' + q + '\\u201d';
+    let html = '';
+    const shown = matches.slice(0, 25);
+    for (let k = 0; k < shown.length; k++) {{
+      const i = shown[k];
+      const c = D.coffees[i];
+      html += '<li>' + stockBadge(i) + ' <a href="' + esc(c.url) + '" target="_blank">' + esc(c.name) + '</a>'
+        + ' <span class="near">score ' + esc(c.score) + (c.price ? ' \\u00b7 $' + esc(c.price) : '')
+        + (c.processing ? ' \\u00b7 ' + esc(c.processing) : '') + '</span>';
+      if (matches.length <= 3 && c.near && c.near.length) {{
+        const parts = c.near.map(function(n, rank) {{
+          return (matches.length === 1 ? (rank + 1) + '. ' : '')
+            + '<a href="' + esc(D.coffees[n.i].url) + '" target="_blank">' + esc(D.coffees[n.i].name) + '</a> (' + n.d.toFixed(2) + ')';
+        }});
+        html += '<div class="near">Nearest in stock: ' + parts.join(' \\u00b7 ') + '</div>';
+      }}
+      html += '</li>';
+    }}
+    if (matches.length > shown.length) {{
+      html += '<li class="near">\\u2026 and ' + (matches.length - shown.length) + ' more</li>';
+    }}
+    panelList.innerHTML = html;
+    panel.style.display = '';
+  }}
+
+  function apply() {{
+    const q = input.value.trim();
+    window._searchMatches = searchMatchIndices(q);
+    // Only trace neighbors for a narrow search — a dozen rings is noise.
+    const near = [];
+    if (window._searchMatches.length && window._searchMatches.length <= 3) {{
+      const seen = {{}};
+      window._searchMatches.forEach(function(i) {{ seen[i] = true; }});
+      window._searchMatches.forEach(function(i) {{
+        (D.coffees[i].near || []).forEach(function(n) {{
+          if (!seen[n.i]) {{ seen[n.i] = true; near.push(n.i); }}
+        }});
+      }});
+    }}
+    window._searchNear = near;
+    countEl.textContent = q
+      ? (window._searchMatches.length + (window._searchMatches.length === 1 ? ' match' : ' matches'))
+      : '';
+    renderPanel(q);
+    if (window._renderUmap) window._renderUmap();
+    if (window._renderBiplot) window._renderBiplot();
+    if (window._renderBoxPlots) window._renderBoxPlots();
+    if (window._renderExplore) window._renderExplore();
+    if (window._renderSuperlatives) window._renderSuperlatives();
+  }}
+
+  let timer = null;
+  input.addEventListener('input', function() {{
+    clearTimeout(timer);
+    timer = setTimeout(apply, 150);
+  }});
+  input.addEventListener('keydown', function(e) {{
+    if (e.key === 'Escape') {{ input.value = ''; apply(); }}
+  }});
+  document.getElementById('search-clear').addEventListener('click', function() {{
+    input.value = '';
+    apply();
+    input.focus();
+  }});
+  document.addEventListener('keydown', function(e) {{
+    if (e.key === '/' && document.activeElement !== input) {{
+      e.preventDefault();
+      input.focus();
+    }}
+  }});
+}})();
+
 // --- Section 1: UMAP Scatter ---
 (function() {{
   const chart = initChart('chart-umap');
@@ -395,6 +678,29 @@ function initChart(id) {{
         lineStyle: {{ color: '#fff', opacity: 0.3, width: 1, type: 'dashed' }},
         z: 5
       }});
+    }}
+    // --- Search highlight: rings on matches and their nearest in-stock coffees ---
+    const hl = searchOverlaySeries(function(i) {{ return [frame.x[i], frame.y[i]]; }});
+    if (hl.length) {{
+      const links = [];
+      window._searchMatches.forEach(function(i) {{
+        if (window._searchMatches.length > 3) return;
+        (coffees[i].near || []).forEach(function(n) {{
+          links.push([{{ coord: [frame.x[i], frame.y[i]] }}, {{ coord: [frame.x[n.i], frame.y[n.i]] }}]);
+        }});
+      }});
+      if (links.length) {{
+        series.push({{
+          name: 'Match\\u2194Nearest',
+          type: 'lines',
+          coordinateSystem: 'cartesian2d',
+          data: links,
+          lineStyle: {{ color: SEARCH_COLOR, opacity: 0.45, width: 1, type: 'dashed' }},
+          silent: true,
+          z: 15
+        }});
+      }}
+      hl.forEach(function(s) {{ series.push(s); }});
     }}
     chart.setOption({{
       tooltip: {{
@@ -554,6 +860,12 @@ function initChart(id) {{
 
     // Origin crosshair
     const axisExtent = maxRange * 1.1;
+
+    // --- Search highlight ---
+    searchOverlaySeries(function(i) {{
+      if (!scores[i] || scores[i].length <= Math.max(pcX, pcY)) return null;
+      return [scores[i][pcX], scores[i][pcY]];
+    }}).forEach(function(s) {{ series.push(s); }});
 
     chart.setOption({{
       tooltip: {{
@@ -754,7 +1066,7 @@ function initChart(id) {{
       tooltip: {{ trigger: 'item' }},
       xAxis: {{ type: 'category', data: cupDims, axisLabel: {{ rotate: 45, fontSize: 9, color: '#999' }} }},
       yAxis: {{ type: 'value', min: 0, max: 10, name: 'Score', nameTextStyle: {{ color: '#999' }}, axisLabel: {{ color: '#999' }} }},
-      series: [{{ type: 'boxplot', data: cupBox, itemStyle: {{ color: '#4dc9f6', borderColor: '#4dc9f6' }} }}],
+      series: [{{ type: 'boxplot', data: cupBox, itemStyle: {{ color: '#4dc9f6', borderColor: '#4dc9f6' }} }}].concat(searchBoxOverlay(0, 10)),
       animation: false
     }}, true);
     chartFlav.setOption({{
@@ -762,7 +1074,7 @@ function initChart(id) {{
       tooltip: {{ trigger: 'item' }},
       xAxis: {{ type: 'category', data: flavDims, axisLabel: {{ rotate: 45, fontSize: 9, color: '#999' }} }},
       yAxis: {{ type: 'value', min: 0, max: 5, name: 'Score', nameTextStyle: {{ color: '#999' }}, axisLabel: {{ color: '#999' }} }},
-      series: [{{ type: 'boxplot', data: flavBox, itemStyle: {{ color: '#50fa7b', borderColor: '#50fa7b' }} }}],
+      series: [{{ type: 'boxplot', data: flavBox, itemStyle: {{ color: '#50fa7b', borderColor: '#50fa7b' }} }}].concat(searchBoxOverlay(10, flavDims.length)),
       animation: false
     }}, true);
   }}
@@ -776,7 +1088,8 @@ function initChart(id) {{
     }});
     const flavSeries = names.map(function(n, ai) {{
       return {{ name: n, type: 'boxplot', data: groups[ai].slice(10), itemStyle: {{ color: colors[ai], borderColor: colors[ai] }} }};
-    }});
+    }}).concat(searchBoxOverlay(10, flavDims.length));
+    cupSeries.push.apply(cupSeries, searchBoxOverlay(0, 10));
     chartCup.setOption({{
       title: {{ text: 'Cupping Scores (0\\u201310)', textStyle: {{ color: '#ccc', fontSize: 12 }}, left: 'center' }},
       tooltip: {{ trigger: 'item' }},
@@ -1003,6 +1316,13 @@ function initChart(id) {{
     const highVals = pairs.map(function(p) {{ return p.high_val; }});
     const lowVals = pairs.map(function(p) {{ return p.low_val; }});
 
+    // Ring whichever end of a pair the search matched
+    const hitPts = [];
+    pairs.forEach(function(p, i) {{
+      if (searchIsHitName(p.high_name)) hitPts.push([p.high_val, i, p.high_name]);
+      if (searchIsHitName(p.low_name)) hitPts.push([p.low_val, i, p.low_name]);
+    }});
+
     chart.setOption({{
       tooltip: {{
         trigger: 'axis',
@@ -1022,7 +1342,7 @@ function initChart(id) {{
       series: [
         {{ name: 'HIGH', type: 'scatter', data: highVals.map(function(v, i) {{ return [v, i]; }}), symbolSize: 12, itemStyle: {{ color: '#50fa7b' }} }},
         {{ name: 'LOW', type: 'scatter', data: lowVals.map(function(v, i) {{ return [v, i]; }}), symbolSize: 12, itemStyle: {{ color: '#e94560' }} }},
-      ],
+      ].concat(hitPts.length ? [searchRingSeries('\\u25c9 Search match', hitPts, SEARCH_COLOR, 22, false)] : []),
       legend: {{ textStyle: {{ color: '#ccc' }} }}
     }}, true);
   }}
@@ -1052,16 +1372,17 @@ function initChart(id) {{
 
   function renderTable(superlatives, outliers, typicals) {{
     let html = '';
+    function rowClass(name) {{ return searchIsHitName(name) ? ' class="search-hit"' : ''; }}
     superlatives.forEach(function(s) {{
-      html += '<tr><td>' + s.category + '</td><td>' + coffeeLink(s.name, s.url) + '</td><td>' + s.value + '</td></tr>';
+      html += '<tr' + rowClass(s.name) + '><td>' + s.category + '</td><td>' + coffeeLink(s.name, s.url) + '</td><td>' + s.value + '</td></tr>';
     }});
     html += '<tr><td colspan="3" style="padding-top:1rem;color:#e94560;font-weight:bold">Most Unusual (farthest from average)</td></tr>';
     outliers.forEach(function(o) {{
-      html += '<tr><td>Outlier (dist=' + o.dist.toFixed(2) + ')</td><td>' + coffeeLink(o.name, o.url) + '</td><td>' + o.dims + '</td></tr>';
+      html += '<tr' + rowClass(o.name) + '><td>Outlier (dist=' + o.dist.toFixed(2) + ')</td><td>' + coffeeLink(o.name, o.url) + '</td><td>' + o.dims + '</td></tr>';
     }});
     html += '<tr><td colspan="3" style="padding-top:1rem;color:#4dc9f6;font-weight:bold">Most Typical (closest to average)</td></tr>';
     typicals.forEach(function(t) {{
-      html += '<tr><td>Typical (dist=' + t.dist.toFixed(2) + ')</td><td>' + coffeeLink(t.name, t.url) + '</td><td></td></tr>';
+      html += '<tr' + rowClass(t.name) + '><td>Typical (dist=' + t.dist.toFixed(2) + ')</td><td>' + coffeeLink(t.name, t.url) + '</td><td></td></tr>';
     }});
     tbody.innerHTML = html;
   }}
